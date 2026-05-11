@@ -1,0 +1,7 @@
+PCSpecProbe_report_*.txt
+*.spec
+build/
+dist/
+build_env/
+__pycache__/
+*.pyc
