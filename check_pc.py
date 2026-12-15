@@ -9,6 +9,7 @@ No external pip packages required.
 """
 
 import ctypes
+import datetime
 import json
 import math
 import os
@@ -315,6 +316,104 @@ def get_cpu_temps() -> list:
     return data
 
 
+CRASH_DAYS = 90
+
+# Common bugcheck (BSOD) codes → (name, likely cause)
+_BUGCHECKS = {
+    0x0A:  ('IRQL_NOT_LESS_OR_EQUAL',          'driver or RAM'),
+    0x1A:  ('MEMORY_MANAGEMENT',               'RAM'),
+    0x1E:  ('KMODE_EXCEPTION_NOT_HANDLED',     'driver'),
+    0x3B:  ('SYSTEM_SERVICE_EXCEPTION',        'driver'),
+    0x50:  ('PAGE_FAULT_IN_NONPAGED_AREA',     'RAM or driver'),
+    0x7A:  ('KERNEL_DATA_INPAGE_ERROR',        'disk'),
+    0x77:  ('KERNEL_STACK_INPAGE_ERROR',       'disk'),
+    0x7E:  ('SYSTEM_THREAD_EXCEPTION_NOT_HANDLED', 'driver'),
+    0x9F:  ('DRIVER_POWER_STATE_FAILURE',      'driver / sleep'),
+    0xD1:  ('DRIVER_IRQL_NOT_LESS_OR_EQUAL',   'driver'),
+    0xEF:  ('CRITICAL_PROCESS_DIED',           'system files or disk'),
+    0xF4:  ('CRITICAL_OBJECT_TERMINATION',     'disk'),
+    0x101: ('CLOCK_WATCHDOG_TIMEOUT',          'CPU'),
+    0x10D: ('WDF_VIOLATION',                   'driver'),
+    0x116: ('VIDEO_TDR_FAILURE',               'GPU'),
+    0x117: ('VIDEO_TDR_TIMEOUT_DETECTED',      'GPU'),
+    0x119: ('VIDEO_SCHEDULER_INTERNAL_ERROR',  'GPU'),
+    0x124: ('WHEA_UNCORRECTABLE_ERROR',        'hardware — CPU/RAM/overheating'),
+    0x133: ('DPC_WATCHDOG_VIOLATION',          'driver or SSD firmware'),
+    0x139: ('KERNEL_SECURITY_CHECK_FAILURE',   'driver or RAM'),
+    0x154: ('UNEXPECTED_STORE_EXCEPTION',      'disk'),
+}
+
+
+def _bugcheck_label(code: int) -> str:
+    name, cause = _BUGCHECKS.get(code, ('unknown code', ''))
+    return f'0x{code:X} {name}' + (f' ({cause})' if cause else '')
+
+
+def get_crash_history(days: int = CRASH_DAYS) -> dict:
+    """Read BSODs (1001), unexpected restarts (41) and log clears (104)."""
+    data = _ps_json(
+        f'$since=(Get-Date).AddDays(-{days});'
+        "$ev=Get-WinEvent -FilterHashtable @{LogName='System';Id=41,1001,104;"
+        'StartTime=$since} -ErrorAction SilentlyContinue | Where-Object {'
+        "($_.Id -eq 41 -and $_.ProviderName -match 'Kernel-Power') -or "
+        "($_.Id -eq 1001 -and $_.ProviderName -match 'SystemErrorReporting|BugCheck') -or "
+        "($_.Id -eq 104 -and $_.ProviderName -match 'Eventlog')};"
+        '$old=Get-WinEvent -LogName System -MaxEvents 1 -Oldest -ErrorAction SilentlyContinue;'
+        '[PSCustomObject]@{'
+        'Oldest=$(if($old){$old.TimeCreated.ToString("s")}else{""});'
+        'Events=@($ev | ForEach-Object {[PSCustomObject]@{Id=$_.Id;'
+        'Time=$_.TimeCreated.ToString("s");'
+        'P0=$(if($_.Properties.Count){[string]$_.Properties[0].Value}else{""})}})}',
+        timeout=60)
+    if isinstance(data, list):
+        data = data[0] if data else None
+    if not isinstance(data, dict):
+        return {'ok': False}
+
+    events = data.get('Events') or []
+    if isinstance(events, dict):
+        events = [events]
+
+    def _ts(s):
+        try:
+            return datetime.datetime.strptime(s[:19], '%Y-%m-%dT%H:%M:%S')
+        except Exception:
+            return None
+
+    crashes, power_losses, clears = [], [], []
+    for e in events:
+        t, p0 = _ts(e.get('Time') or ''), (e.get('P0') or '').strip()
+        if t is None:
+            continue
+        if e.get('Id') == 1001:
+            m = re.match(r'0x([0-9a-fA-F]+)', p0)
+            crashes.append((t, int(m.group(1), 16) if m else None))
+        elif e.get('Id') == 41:
+            try:
+                code = int(p0)
+            except ValueError:
+                code = 0
+            power_losses.append((t, code))
+        elif e.get('Id') == 104:
+            clears.append(t)
+
+    # A Kernel-Power 41 with a bugcheck code but no matching 1001 event is a
+    # crash whose dump failed to write — count it as a crash too.
+    for t, code in power_losses:
+        if code and not any(abs((t - ct).total_seconds()) < 600 for ct, _ in crashes):
+            crashes.append((t, code))
+    hard_offs = [t for t, code in power_losses if not code]
+
+    crashes.sort(key=lambda x: x[0], reverse=True)
+    return {
+        'ok': True,
+        'crashes': crashes,
+        'hard_offs': sorted(hard_offs, reverse=True),
+        'clears': sorted(clears, reverse=True),
+        'oldest': _ts(data.get('Oldest') or ''),
+    }
+
+
 # ── Benchmark ──────────────────────────────────────────────────────────────
 
 def run_benchmark(n: int = 1_000_000) -> float:
@@ -476,6 +575,7 @@ def main():
     activation = get_activation()
     uptime     = get_uptime()
     cpu_temps  = get_cpu_temps()
+    crash_hist = get_crash_history()
     print(f'\r  {C.GREEN}Data collected.{C.RESET}                          \n')
 
     # ── CPU ────────────────────────────────────────────────────────────────
@@ -851,6 +951,59 @@ def main():
         _log(f'  Uptime: {total_days} days (notable)')
     else:
         row_ok('Uptime normal', f'{total_days:.1f} days')
+    _box_bot()
+
+    # ── Crash history (BSOD) ───────────────────────────────────────────────
+    _box_top(f'CRASH HISTORY (LAST {CRASH_DAYS} DAYS)')
+    _log(f'\nCrash History (last {CRASH_DAYS} days)')
+    if not crash_hist.get('ok'):
+        row_warn('Crash history', 'Could not read the Windows event log')
+        _log('  Crash history: unreadable')
+    else:
+        crashes   = crash_hist['crashes']
+        hard_offs = crash_hist['hard_offs']
+        clears    = crash_hist['clears']
+        oldest    = crash_hist['oldest']
+        if oldest:
+            cover = (datetime.datetime.now() - oldest).days
+            row_info('Event log starts', oldest.strftime('%Y-%m-%d'),
+                     f'{cover} days of history')
+            _log(f'  Event log starts: {oldest:%Y-%m-%d} ({cover} days)')
+            if cover < CRASH_DAYS:
+                row_warn('Short history', f'only {cover} days',
+                         'Fresh Windows install or log was cleared — older crashes hidden')
+        n = len(crashes)
+        if n >= 3:
+            row_danger('BLUE SCREEN CRASHES', f'{n} in {CRASH_DAYS} days',
+                       'Frequent crashes — likely a hardware or driver fault')
+            issues.append(f'{n} blue-screen (BSOD) crashes in the last {CRASH_DAYS} days')
+        elif n:
+            row_warn('Blue screen crashes', f'{n} in {CRASH_DAYS} days',
+                     'Occasional — ask the seller what caused it')
+        else:
+            row_ok('Blue screen crashes', 'None')
+        _log(f'  BSOD crashes: {n}')
+        for t, code in crashes[:5]:
+            lbl = _bugcheck_label(code) if code is not None else 'code unknown'
+            row_info(f'  {t:%Y-%m-%d %H:%M}', lbl, indent=2)
+            _log(f'    {t:%Y-%m-%d %H:%M}  {lbl}')
+        if n > 5:
+            row_info('  ...', f'{n - 5} more')
+
+        h = len(hard_offs)
+        if h >= 5:
+            row_warn('Sudden power-offs', f'{h} in {CRASH_DAYS} days',
+                     'Power loss or forced off — check battery / charger / freezes')
+        elif h:
+            row_info('Sudden power-offs', f'{h}', 'Power loss or power button held')
+        else:
+            row_ok('Sudden power-offs', 'None')
+        _log(f'  Sudden power-offs: {h}')
+
+        if clears:
+            row_warn('System log was cleared', clears[0].strftime('%Y-%m-%d %H:%M'),
+                     'Someone wiped the event log — crash history may be hidden')
+            _log(f'  !! System log cleared on {clears[0]:%Y-%m-%d %H:%M}')
     _box_bot()
 
     # ── Windows activation ─────────────────────────────────────────────────

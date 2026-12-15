@@ -76,6 +76,7 @@ This unlocks full SMART disk data and ensures the Windows activation check reads
 | **SMART disk health** | Reads the drive's internal power-on hour counter, error counts, and SSD wear level. A seller cannot fake this — it is stored inside the drive's own firmware. A "new" SSD with 15,000 power-on hours has been running for over a year continuously. |
 | **Battery health** | Reads the battery chip's design capacity vs its current maximum capacity. A battery at 60% health means the machine has been heavily used regardless of what the seller claims. |
 | **System uptime** | Checks how long the PC has been running without a restart. A machine with 60+ days of uptime was never shut down — a strong sign it was a display or demo unit. |
+| **Blue screen (BSOD) crash history** | Reads the Windows event log for blue-screen crashes in the last 90 days, names each crash code and its likely cause (RAM, disk, GPU, driver), and counts sudden power-offs. Also warns if the event log was cleared or is suspiciously short — a common way to hide crash history. |
 
 ### General Verification
 
@@ -177,7 +178,6 @@ These features are planned for a future update. The goal is to make PCSpecProbe 
 
 | Feature | Why it is planned |
 |---|---|
-| **BSOD / crash history** | Reads Windows Event Log for blue screens, kernel panics, and unexpected shutdowns in the last 30 days. A PC with 20 crashes last month is a serious problem no seller will mention. |
 | **KMS / crack tool detection** | Windows can show "Genuine" via a KMS emulator hack. Scanning installed programs and startup entries for known piracy tools (KMSPico, KMSAuto, Windows Loader, etc.) will catch this case. |
 | **CPU throttle stress test** | Runs the benchmark 3 times back-to-back. If performance drops more than 30% by the third run, the CPU is thermally throttling — meaning the cooling system is failing or the thermal paste is dried out. |
 | **Startup program scan** | Lists everything that runs at startup. Crypto miners, remote access tools left running, and crack activators all hide in startup entries. |
